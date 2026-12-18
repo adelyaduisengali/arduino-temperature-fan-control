@@ -6,6 +6,8 @@
 //  - proportional fan speed
 //  - moving-average filter for sensor noise
 //  - LED status indication (normal / cooling / overheat)
+//  - sensor fault detection with fail-safe mode (fan 100%, red LED blinks)
+//  - fault debounce: state changes only after 5 consecutive readings
 //  - serial monitoring
 
 const int fanPin    = 9;   // PWM -> L293D Enable 1
@@ -13,10 +15,15 @@ const int tempPin   = A0;  // TMP36 output
 const int setPin    = A1;  // potentiometer (setpoint)
 const int greenLed  = 4;   // normal
 const int yellowLed = 5;   // fan running
-const int redLed    = 6;   // overheat
+const int redLed    = 6;   // overheat / sensor fault
 
 const float HYSTERESIS = 2.0;   // °C below setpoint to switch fan off
 const float RANGE      = 10.0;  // °C above setpoint to reach full speed
+
+// Valid sensor range: readings outside it mean a broken/disconnected sensor
+const float TEMP_MIN_VALID = -30.0;
+const float TEMP_MAX_VALID = 110.0;
+const int   FAULT_CONFIRM  = 5;   // readings in a row needed to change fault state
 
 // Moving-average filter
 const int N = 10;
@@ -25,6 +32,9 @@ int idx = 0;
 bool filled = false;
 
 bool fanOn = false;
+bool blinkState = false;
+bool sensorFault = false;
+int  faultCount = 0;
 
 float readTemperature() {
   int reading = analogRead(tempPin);
@@ -32,8 +42,8 @@ float readTemperature() {
   return (voltage - 0.5) * 100.0;
 }
 
-float filteredTemperature() {
-  samples[idx] = readTemperature();
+float filteredTemperature(float raw) {
+  samples[idx] = raw;
   idx = (idx + 1) % N;
   if (idx == 0) filled = true;
 
@@ -52,7 +62,48 @@ void setup() {
 }
 
 void loop() {
-  float temp = filteredTemperature();
+  float raw = readTemperature();
+
+  // ===== FAIL-SAFE: sensor fault detection =====
+  // Checked on the raw value, so the filter does not hide or delay the fault
+  bool outOfRange = (raw < TEMP_MIN_VALID || raw > TEMP_MAX_VALID);
+
+  // Debounce: change state only after several consistent readings
+  if (outOfRange != sensorFault) {
+    faultCount++;
+    if (faultCount >= FAULT_CONFIRM) {
+      sensorFault = outOfRange;
+      faultCount = 0;
+    }
+  } else {
+    faultCount = 0;
+  }
+
+  if (sensorFault) {
+    analogWrite(fanPin, 255);          // safest state: full cooling
+    digitalWrite(greenLed, LOW);
+    digitalWrite(yellowLed, LOW);
+    blinkState = !blinkState;          // red LED blinks
+    digitalWrite(redLed, blinkState);
+
+    Serial.print("SENSOR FAULT! Raw: ");
+    Serial.print(raw, 1);
+    Serial.println(" C | Fan: 100 % (fail-safe)");
+
+    filled = false;                    // reset filter so old data is not reused
+    idx = 0;
+    fanOn = true;
+    delay(200);
+    return;
+  }
+
+  // Skip unconfirmed out-of-range readings so they do not enter the filter
+  if (outOfRange) {
+    delay(200);
+    return;
+  }
+
+  float temp = filteredTemperature(raw);
 
   // Setpoint from potentiometer: 20..35 °C
   float setpoint = map(analogRead(setPin), 0, 1023, 200, 350) / 10.0;
